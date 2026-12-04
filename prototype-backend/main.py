@@ -1,29 +1,24 @@
 from typing import List, Optional
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, HTTPException, Body, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
-import functions as fn
+import functions
 
-app = FastAPI(title="Bill Creep Finder — Prototype API")
+app = FastAPI(title="Bill Creep Finder API")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+functions.seed_demo_data()
 
-@app.on_event("startup")
-def on_startup():
-    fn.init_db()
-    db = fn.SessionLocal()
-    try:
-        fn.seed_demo_data(db)
-    finally:
-        db.close()
+
+class Users(BaseModel):
+    user_name: str
+    password: str
 
 
 class LineItemIn(BaseModel):
@@ -46,86 +41,82 @@ class BillCreate(BaseModel):
 
 
 class ActionUpdate(BaseModel):
-    status: str  # Active | Downgraded | Cancelled
+    status: str
+
+
+@app.post("/auth/register")
+def register_user(user: Users):
+    if functions.register_user(user_name=user.user_name, password=user.password, user_role="user") is True:
+        return {"message": "user registered successfully"}
+    raise HTTPException(status_code=400, detail="Username already exists")
+
+
+@app.post("/auth/login")
+def login(username=Body(), password=Body()):
+    tokens = functions.verify_login(username=username, password=password)
+    if not tokens:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    return tokens
+
+
+@app.post("/auth/refresh")
+def refresh(refresh_token: str = Body(..., embed=True)):
+    payload = functions.verify_token(token=refresh_token, token_type="refresh")
+    if not payload:
+        raise HTTPException(status_code=401, detail="Invalid or Expired Token")
+    username = payload.get("username")
+    user_role = payload.get("user_role", "user")
+    access_token = functions.create_token(username=username, token_type="access", user_role=user_role)
+    new_refresh_token = functions.create_token(username=username, token_type="refresh", user_role=user_role)
+    return {"access_token": access_token, "refresh_token": new_refresh_token}
 
 
 @app.get("/dashboard")
-def get_dashboard(db: Session = Depends(fn.get_db)):
-    subs = db.query(fn.Subscription).all()
-    analyzed = [fn.analyze_subscription(s) for s in subs]
-
-    total_annual_leak = round(sum(a["annual_leak"] for a in analyzed), 2)
-    flagged_count = sum(1 for a in analyzed if a["monthly_delta"] > 0 and a["status"] == "Active")
-    promo_alerts = [a for a in analyzed if a["promo_warning"] and a["status"] == "Active"]
-    avg_creep = round(
-        sum(a["creep_score"] for a in analyzed if a["creep_score"] > 0) / max(1, flagged_count), 1
-    ) if flagged_count else 0
-
-    return {
-        "total_annual_leak": total_annual_leak,
-        "flagged_count": flagged_count,
-        "promo_warnings_count": len(promo_alerts),
-        "average_creep_score": avg_creep,
-        "subscriptions": analyzed
-    }
+def get_dashboard(token=Header(None)):
+    return functions.get_dashboard_data()
 
 
 @app.post("/subscriptions")
-def create_subscription(payload: SubscriptionCreate, db: Session = Depends(fn.get_db)):
-    sub = fn.Subscription(**payload.model_dump())
-    db.add(sub)
-    db.commit()
-    db.refresh(sub)
-    return fn.analyze_subscription(sub)
+def create_subscription(payload: SubscriptionCreate, token=Header(None)):
+    return functions.create_subscription_record(
+        name=payload.name,
+        category=payload.category,
+        payment_method=payload.payment_method,
+        promo_price=payload.promo_price,
+        standard_price=payload.standard_price,
+        promo_days_left=payload.promo_days_left,
+    )
 
 
 @app.post("/subscriptions/{sub_id}/bills")
-def add_bill(sub_id: int, payload: BillCreate, db: Session = Depends(fn.get_db)):
-    sub = db.query(fn.Subscription).filter(fn.Subscription.id == sub_id).first()
-    if not sub:
+def add_bill(sub_id: int, payload: BillCreate, token=Header(None)):
+    result = functions.add_bill_record(
+        sub_id=sub_id,
+        billing_month=payload.billing_month,
+        items=[item.model_dump() for item in payload.items],
+    )
+    if result is None:
         raise HTTPException(status_code=404, detail="Subscription not found")
-
-    total = round(sum(item.amount for item in payload.items), 2)
-    bill = fn.Bill(subscription_id=sub.id, billing_month=payload.billing_month, total_amount=total)
-    db.add(bill)
-    db.flush()
-
-    for item in payload.items:
-        db.add(fn.BillItem(bill_id=bill.id, label=item.label, amount=item.amount))
-
-    db.commit()
-    db.refresh(sub)
-    return fn.analyze_subscription(sub)
+    return result
 
 
 @app.patch("/subscriptions/{sub_id}/action")
-def log_user_action(sub_id: int, payload: ActionUpdate, db: Session = Depends(fn.get_db)):
-    sub = db.query(fn.Subscription).filter(fn.Subscription.id == sub_id).first()
-    if not sub:
-        raise HTTPException(status_code=404, detail="Subscription not found")
+def log_user_action(sub_id: int, payload: ActionUpdate, token=Header(None)):
     if payload.status not in {"Active", "Downgraded", "Cancelled"}:
         raise HTTPException(status_code=400, detail="Invalid status")
-
-    sub.status = payload.status
-    db.commit()
-    db.refresh(sub)
-    return fn.analyze_subscription(sub)
+    result = functions.update_subscription_action(sub_id=sub_id, status=payload.status)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Subscription not found")
+    return result
 
 
 @app.post("/reset-demo")
-def reset_demo_data(db: Session = Depends(fn.get_db)):
-    db.query(fn.BillItem).delete()
-    db.query(fn.Bill).delete()
-    db.query(fn.Subscription).delete()
-    db.commit()
-    fn.seed_demo_data(db)
+def reset_demo(token=Header(None)):
+    functions.reset_demo_records()
     return {"message": "Demo data reset"}
 
 
 @app.delete("/purge")
-def purge_all_data(db: Session = Depends(fn.get_db)):
-    db.query(fn.BillItem).delete()
-    db.query(fn.Bill).delete()
-    db.query(fn.Subscription).delete()
-    db.commit()
+def purge_data(token=Header(None)):
+    functions.purge_all_records()
     return {"message": "All user bill records permanently deleted"}

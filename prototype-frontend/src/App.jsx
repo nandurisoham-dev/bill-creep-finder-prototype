@@ -4,91 +4,305 @@ import "./App.css";
 const API = "http://127.0.0.1:8000";
 
 export default function App() {
+  const [mode, setMode] = useState("login"); // "login" | "register"
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [authUser, setAuthUser] = useState("");
+  const [tokens, setTokens] = useState({ access_token: "", refresh_token: "" });
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
+
   const [data, setData] = useState(null);
   const [selectedId, setSelectedId] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [statusMsg, setStatusMsg] = useState("");
 
-  // Add subscription form
   const [name, setName] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("UPI AutoPay");
 
-  // Add bill comparison form
   const [month, setMonth] = useState("Dec 2026");
   const [itemLabel, setItemLabel] = useState("Base Plan");
   const [itemAmount, setItemAmount] = useState("");
   const [feeLabel, setFeeLabel] = useState("");
   const [feeAmount, setFeeAmount] = useState("");
 
-  async function loadDashboard() {
-    setLoading(true);
-    const res = await fetch(`${API}/dashboard`);
-    const json = await res.json();
-    setData(json);
-    if (!selectedId && json.subscriptions.length > 0) {
-      setSelectedId(json.subscriptions[0].id);
+  function buildHeaders(activeAccess = tokens.access_token) {
+    const headers = { "Content-Type": "application/json" };
+    if (activeAccess) {
+      headers.token = activeAccess;
     }
-    setLoading(false);
+    return headers;
+  }
+
+  async function loadDashboard(activeAccess = tokens.access_token) {
+    setLoading(true);
+    setError("");
+    try {
+      const res = await fetch(`${API}/dashboard`, {
+        headers: activeAccess ? { token: activeAccess } : {},
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      setData(json);
+      if (json.subscriptions?.length > 0) {
+        const exists = json.subscriptions.some((s) => s.id === selectedId);
+        if (!exists) setSelectedId(json.subscriptions[0].id);
+      } else {
+        setSelectedId(null);
+      }
+    } catch (err) {
+      setError(`Backend unreachable (${API}): ${err.message}`);
+    } finally {
+      setLoading(false);
+    }
   }
 
   useEffect(() => {
-    loadDashboard();
-  }, []);
+    if (isLoggedIn) {
+      loadDashboard();
+    }
+  }, [isLoggedIn]);
+
+  async function handleAuth(e) {
+    e.preventDefault();
+    const cleanUser = username.trim().toLowerCase();
+    if (!cleanUser || !password) return;
+    setError("");
+    setStatusMsg("");
+    try {
+      if (mode === "register") {
+        const regRes = await fetch(`${API}/auth/register`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ user_name: cleanUser, password }),
+        });
+        const regBody = await regRes.json();
+        if (!regRes.ok) throw new Error(regBody.detail || `Register failed (${regRes.status})`);
+      }
+
+      const loginRes = await fetch(`${API}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: cleanUser, password }),
+      });
+      const loginBody = await loginRes.json();
+      if (!loginRes.ok) throw new Error(loginBody.detail || `Login failed (${loginRes.status})`);
+
+      setTokens({
+        access_token: loginBody.access_token,
+        refresh_token: loginBody.refresh_token,
+      });
+      setAuthUser(cleanUser);
+      setUsername(cleanUser);
+      setPassword("");
+      setIsLoggedIn(true);
+      setStatusMsg(
+        mode === "register"
+          ? `Registered & logged in as ${cleanUser}`
+          : `Logged in as ${cleanUser}`
+      );
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleRefresh() {
+    if (!tokens.refresh_token) {
+      setError("No refresh token available.");
+      return;
+    }
+    setError("");
+    setStatusMsg("");
+    try {
+      const res = await fetch(`${API}/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: tokens.refresh_token }),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.detail || `Refresh failed (${res.status})`);
+      setTokens({
+        access_token: body.access_token,
+        refresh_token: body.refresh_token,
+      });
+      setStatusMsg("JWT access & refresh tokens rotated.");
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  function handleLogout() {
+    setIsLoggedIn(false);
+    setAuthUser("");
+    setTokens({ access_token: "", refresh_token: "" });
+    setData(null);
+    setSelectedId(null);
+    setStatusMsg("");
+    setError("");
+  }
 
   async function handleAddSubscription(e) {
     e.preventDefault();
     if (!name.trim()) return;
-    const res = await fetch(`${API}/subscriptions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, payment_method: paymentMethod }),
-    });
-    const created = await res.json();
-    setName("");
-    await loadDashboard();
-    setSelectedId(created.id);
+    setError("");
+    try {
+      const res = await fetch(`${API}/subscriptions`, {
+        method: "POST",
+        headers: buildHeaders(),
+        body: JSON.stringify({ name: name.trim(), payment_method: paymentMethod }),
+      });
+      if (!res.ok) throw new Error(`Failed to add service (${res.status})`);
+      const created = await res.json();
+      setName("");
+      await loadDashboard();
+      if (created?.id) setSelectedId(created.id);
+    } catch (err) {
+      setError(err.message);
+    }
   }
 
   async function handleAddBill(e) {
     e.preventDefault();
-    if (!selectedId || !itemAmount) return;
-    const items = [{ label: itemLabel || "Base Plan", amount: parseFloat(itemAmount) }];
-    if (feeLabel.trim() && feeAmount !== "") {
-      items.push({ label: feeLabel.trim(), amount: parseFloat(feeAmount) });
+    const parsedItem = parseFloat(itemAmount);
+    if (!selectedId || Number.isNaN(parsedItem)) {
+      setError("Enter a valid numeric amount for line item 1.");
+      return;
     }
-    await fetch(`${API}/subscriptions/${selectedId}/bills`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ billing_month: month, items }),
-    });
-    setItemAmount("");
-    setFeeLabel("");
-    setFeeAmount("");
-    await loadDashboard();
+    setError("");
+    try {
+      const items = [{ label: itemLabel.trim() || "Base Plan", amount: parsedItem }];
+      const parsedFee = parseFloat(feeAmount);
+      if (feeLabel.trim() && !Number.isNaN(parsedFee)) {
+        items.push({ label: feeLabel.trim(), amount: parsedFee });
+      }
+      const res = await fetch(`${API}/subscriptions/${selectedId}/bills`, {
+        method: "POST",
+        headers: buildHeaders(),
+        body: JSON.stringify({ billing_month: month.trim() || "Dec 2026", items }),
+      });
+      if (!res.ok) throw new Error(`Failed to log bill (${res.status})`);
+      setItemAmount("");
+      setFeeLabel("");
+      setFeeAmount("");
+      await loadDashboard();
+    } catch (err) {
+      setError(err.message);
+    }
   }
 
   async function handleStatusChange(subId, status) {
-    await fetch(`${API}/subscriptions/${subId}/action`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status }),
-    });
-    await loadDashboard();
-  }
-
-  async function handlePurge() {
-    await fetch(`${API}/purge`, { method: "DELETE" });
-    setSelectedId(null);
-    await loadDashboard();
+    setError("");
+    try {
+      const res = await fetch(`${API}/subscriptions/${subId}/action`, {
+        method: "PATCH",
+        headers: buildHeaders(),
+        body: JSON.stringify({ status }),
+      });
+      if (!res.ok) throw new Error(`Failed to update status (${res.status})`);
+      await loadDashboard();
+    } catch (err) {
+      setError(err.message);
+    }
   }
 
   async function handleResetDemo() {
-    await fetch(`${API}/reset-demo`, { method: "POST" });
-    setSelectedId(null);
-    await loadDashboard();
+    setError("");
+    try {
+      const res = await fetch(`${API}/reset-demo`, {
+        method: "POST",
+        headers: tokens.access_token ? { token: tokens.access_token } : {},
+      });
+      if (!res.ok) throw new Error(`Failed to reset demo (${res.status})`);
+      setSelectedId(null);
+      await loadDashboard();
+    } catch (err) {
+      setError(err.message);
+    }
   }
 
-  if (loading || !data) {
-    return <div className="container">Loading Bill Creep Finder Prototype...</div>;
+  async function handlePurge() {
+    setError("");
+    try {
+      const res = await fetch(`${API}/purge`, {
+        method: "DELETE",
+        headers: tokens.access_token ? { token: tokens.access_token } : {},
+      });
+      if (!res.ok) throw new Error(`Failed to purge data (${res.status})`);
+      setSelectedId(null);
+      await loadDashboard();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  if (!isLoggedIn) {
+    return (
+      <div className="container" style={{ maxWidth: "420px", marginTop: "70px" }}>
+        <div className="panel">
+          <h1>Bill Creep Finder</h1>
+          <p className="subtitle">
+            {mode === "register" ? "Register a new account" : "Sign in to continue"}
+          </p>
+
+          <div style={{ display: "flex", gap: "8px", margin: "16px 0" }}>
+            <button
+              type="button"
+              className={mode === "login" ? "btn-primary" : "btn-secondary"}
+              onClick={() => {
+                setMode("login");
+                setError("");
+              }}
+            >
+              Login
+            </button>
+            <button
+              type="button"
+              className={mode === "register" ? "btn-primary" : "btn-secondary"}
+              onClick={() => {
+                setMode("register");
+                setError("");
+              }}
+            >
+              Register
+            </button>
+          </div>
+
+          {error && (
+            <div className="warn-banner">
+              <strong>Error:</strong> {error}
+            </div>
+          )}
+
+          <form className="mini-form" style={{ borderTop: "none", paddingTop: 0 }} onSubmit={handleAuth}>
+            <input
+              type="text"
+              placeholder="Username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+            />
+            <input
+              type="password"
+              placeholder="Password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+            <button type="submit" className="btn-primary">
+              {mode === "register" ? "Register" : "Login"}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  if (loading && !data) return <div className="container">Loading Bill Creep Finder...</div>;
+  if (!data) {
+    return (
+      <div className="container">
+        <p>{error || "No dashboard data."}</p>
+        <button className="btn-primary" onClick={() => loadDashboard()}>Retry</button>
+      </div>
+    );
   }
 
   const selected = data.subscriptions.find((s) => s.id === selectedId) || data.subscriptions[0];
@@ -98,16 +312,25 @@ export default function App() {
       <header className="topbar">
         <div>
           <h1>Bill Creep Finder</h1>
-          <p className="subtitle">Privacy-first recurring bill & UPI AutoPay leak detector (Prototype v0.1)</p>
+          <p className="subtitle">
+            User: <b>{authUser}</b> • JWT Access & Refresh Ready
+          </p>
         </div>
         <div className="privacy-controls">
-          <span className="badge-privacy">No Bank Login • Local SQLite</span>
+          <button className="btn-secondary" onClick={handleRefresh}>Refresh JWT</button>
           <button className="btn-secondary" onClick={handleResetDemo}>Reset Demo Bills</button>
           <button className="btn-danger" onClick={handlePurge}>Purge All Data</button>
+          <button className="btn-secondary" onClick={handleLogout}>Logout</button>
         </div>
       </header>
 
-      {/* Screen 1: Annual Leak Overview */}
+      {statusMsg && <div className="ok-banner">{statusMsg}</div>}
+      {error && (
+        <div className="warn-banner">
+          <strong>Notice:</strong> {error}
+        </div>
+      )}
+
       <section className="kpi-grid">
         <div className="kpi-card highlight">
           <span className="kpi-label">Annualized Bill Leak</span>
@@ -132,7 +355,6 @@ export default function App() {
       </section>
 
       <main className="main-grid">
-        {/* Left Column: Subscriptions & Bill Entry */}
         <div className="panel">
           <h2>1. Tracked Recurring Bills</h2>
           <div className="sub-list">
@@ -199,6 +421,7 @@ export default function App() {
                 />
                 <input
                   type="number"
+                  step="any"
                   placeholder="Amount (₹)"
                   value={itemAmount}
                   onChange={(e) => setItemAmount(e.target.value)}
@@ -213,6 +436,7 @@ export default function App() {
                 />
                 <input
                   type="number"
+                  step="any"
                   placeholder="Amount (₹ or -₹)"
                   value={feeAmount}
                   onChange={(e) => setFeeAmount(e.target.value)}
@@ -223,7 +447,6 @@ export default function App() {
           )}
         </div>
 
-        {/* Right Column: Line-Item Diff & Action Center */}
         <div className="panel">
           {selected ? (
             <>
@@ -232,7 +455,7 @@ export default function App() {
                   <h2>2. Line-Item Creep Breakdown — {selected.name}</h2>
                   <p className="muted">
                     {selected.previous_month
-                      ? `Comparing ${selected.previous_month} (₹${selected.previous_total}) → ${selected.latest_month} (₹${selected.latest_total})`
+                      ? `Comparing ${selected.previous_month} (₹${selected.previous_total}) -> ${selected.latest_month} (₹${selected.latest_total})`
                       : `Latest bill: ${selected.latest_month || "None"} (₹${selected.latest_total || 0})`}
                   </p>
                 </div>
@@ -276,7 +499,6 @@ export default function App() {
                 </div>
               )}
 
-              {/* Screen 4: Action Center & Decision Log */}
               <div className="action-center">
                 <h3>3. Action Center ({selected.payment_method} Playbook)</h3>
                 <ol>
